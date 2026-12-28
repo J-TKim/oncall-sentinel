@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+env
+__pycache__/
+*.pyc
+*.log
+*.err
+state.json
+*_state.json
+pr_watch.json
+pr_watch.lock
+.DS_Store

@@ -1,0 +1,115 @@
+#!/bin/bash
+D=$(cd "$(dirname "$0")" && pwd)
+env_file=${SENTINEL_ENV_FILE:-$HOME/.config/oncall-sentinel/env}
+if [ -f "$env_file" ]; then
+  [[ "$env_file" = /* ]] || env_file=$PWD/$env_file
+  set -a
+  . "$env_file"
+  set +a
+fi
+export SENTINEL_STATE_DIR=${SENTINEL_STATE_DIR:-$HOME/.local/state/oncall-sentinel}
+state=$SENTINEL_STATE_DIR
+
+usage() {
+  echo "Usage: sentinel start [--reset] | wait <seen> | pr-add <owner/repo#number> <thread> [seen-id ...]" >&2
+  exit 1
+}
+
+case "$1" in
+  wait)
+    [ "$#" -eq 2 ] || usage
+    exec "$D/wait_event.sh" "$state/events.log" "$2" ;;
+  pr-add)
+    [ "$#" -ge 3 ] || usage
+    shift
+    mkdir -p "$state" || exit 1
+    exec python3 "$D/pr_add.py" "$@" ;;
+  start)
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --reset ]; } || usage ;;
+  *) usage ;;
+esac
+
+enabled=""
+require() {
+  local name
+  enabled="$enabled $1"
+  shift
+  for name in "$@"; do
+    if [ -z "${!name}" ]; then
+      echo "Missing $name" >&2
+      exit 1
+    fi
+  done
+}
+
+if [ -n "$SENTINEL_GRAFANA_URL" ]; then
+  require alerts SENTINEL_GRAFANA_USER SENTINEL_GRAFANA_PASSWORD SENTINEL_ALERT_ROUTES
+fi
+if [ -n "$SENTINEL_SYNTHETIC_DATASOURCE_UID" ]; then
+  require synthetic SENTINEL_GRAFANA_URL SENTINEL_SYNTHETIC_QUERY
+fi
+if [ -n "$SENTINEL_E2E_REPO" ]; then
+  require e2e SENTINEL_E2E_WORKFLOW SENTINEL_E2E_CHANNEL SENTINEL_E2E_NOTIFY_STEP
+fi
+if [ -n "$SENTINEL_DEPLOY_REPO" ]; then
+  require deploys SENTINEL_DEPLOY_WORKFLOW_IDS SENTINEL_DEPLOY_JOB SENTINEL_DEPLOY_STEPS \
+    SENTINEL_DEPLOY_PREPARE_JOB SENTINEL_DEPLOY_COMPONENTS SENTINEL_DEPLOY_COMPONENT_PATTERN SENTINEL_DEPLOY_TAG_PATTERN
+fi
+if [ -n "$SENTINEL_COMMIT_REPO" ]; then
+  require commits SENTINEL_COMMIT_PATHS SENTINEL_COMMIT_EVENT
+fi
+if [ -n "$SENTINEL_PR_OWNER" ]; then
+  require prs SENTINEL_PR_SELF SENTINEL_PR_SINCE
+fi
+
+mkdir -p "$state" || exit 1
+echo "Enabled watchers:$enabled"
+if [ "$2" = --reset ]; then
+  rm -f "$state/state.json" "$state/synthetic_state.json" "$state/deploy_state.json" "$state/gha_state.json" || exit 1
+fi
+
+seed() {
+  echo "$(date '+%F %T') seed start"
+  if [ -n "$SENTINEL_E2E_REPO" ] && [ ! -f "$state/gha_state.json" ]; then
+    echo '{"failed_run_ids": []}' > "$state/gha_state.json"
+    gh run list -R "$SENTINEL_E2E_REPO" --workflow "$SENTINEL_E2E_WORKFLOW" --limit 20 \
+      --json databaseId,conclusion,status,event,headBranch,createdAt,url |
+      python3 -I "$D/diff_gha.py" "$state/gha_state.json" "$(date '+%H:%M:%S')"
+  fi
+  if [ -n "$SENTINEL_DEPLOY_REPO$SENTINEL_COMMIT_REPO" ] && [ ! -f "$state/deploy_state.json" ]; then
+    python3 "$D/deploy_poll.py"
+  fi
+  if [ -n "$SENTINEL_PR_OWNER" ] && [ ! -f "$state/pr_watch.json" ]; then
+    python3 "$D/pr_comment_poll.py"
+  fi
+  echo "$(date '+%F %T') seed done"
+}
+
+set -m
+children=""
+stop() {
+  for pid in $children; do
+    kill -TERM -- "-$pid" 2>/dev/null
+  done
+  wait 2>/dev/null
+}
+trap stop EXIT
+trap 'exit 1' INT TERM HUP
+
+seed >> "$state/seed.log" 2>&1 &
+children=$!
+wait "$children" || exit 1
+children=""
+if [ -n "$SENTINEL_GRAFANA_URL$SENTINEL_E2E_REPO" ]; then
+  "$D/watch_alerts.sh" >> "$state/events.log" 2>&1 &
+  children="$children $!"
+fi
+if [ -n "$SENTINEL_DEPLOY_REPO$SENTINEL_COMMIT_REPO" ]; then
+  "$D/watch_deploys.sh" &
+  children="$children $!"
+fi
+if [ -n "$SENTINEL_PR_OWNER" ]; then
+  "$D/watch_prs.sh" &
+  children="$children $!"
+fi
+wait
