@@ -1,6 +1,6 @@
 # oncall-sentinel
 
-Oncall Sentinel watches Grafana alerts, synthetic monitors, GitHub Actions, deploys, commits, and pull requests. It writes one line per event for a coding agent to read.
+Oncall Sentinel watches Grafana alerts, synthetic monitors, Airflow task failures, GitHub Actions, deploys, commits, and pull requests. It writes one line per event for a coding agent to read.
 
 ## How the agent gets events
 
@@ -30,7 +30,7 @@ Run `./sentinel start` in the foreground. Use a second terminal for the agent or
 
 The second argument to `pr-add` identifies the discussion thread. Optional comment and review IDs mark items as already seen.
 
-Start keeps saved state. When state is missing, the first deploy, commit, e2e, and PR polls write to `seed.log` so old items stay out of the event log. Use `./sentinel start --reset` to clear the alert, synthetic, deploy, and e2e state files. Deploy state includes commits. Reset keeps `pr_watch.json` and `events.log`.
+Start keeps saved state. When state is missing, the first deploy, commit, e2e, and PR polls write to `seed.log` so old items stay out of the event log. Use `./sentinel start --reset` to clear the alert, synthetic, Airflow, deploy, and e2e state files. Deploy state includes commits. Reset keeps `pr_watch.json` and `events.log`.
 
 ## Variables
 
@@ -41,6 +41,7 @@ Every name in the table starts with `SENTINEL_`. The first setting in each watch
 | Files | `ENV_FILE`, `STATE_DIR` | Both optional. Set `SENTINEL_ENV_FILE` in your shell. The defaults are `~/.config/oncall-sentinel/env` and `~/.local/state/oncall-sentinel`. |
 | Alerts | `GRAFANA_URL`, `GRAFANA_USER`, `GRAFANA_PASSWORD`, `ALERT_ROUTES` | Base URL, basic auth, and a JSON array of routes. The first matching route wins. |
 | Synthetic | `SYNTHETIC_DATASOURCE_UID`, `SYNTHETIC_QUERY` | Requires alerts. Use PromQL with the sample time as the value and labels `monitor`, `status`, and `failure_kind`. |
+| Airflow | `AIRFLOW_DATASOURCE_UID`, `AIRFLOW_REGION`, `AIRFLOW_LOG_GROUP`, `AIRFLOW_ROUTES` | Requires alerts. Use a CloudWatch datasource in Grafana, its AWS region, the log group with the Airflow scheduler log, and a JSON array of routes. |
 | E2e | `E2E_REPO`, `E2E_WORKFLOW`, `E2E_CHANNEL`, `E2E_NOTIFY_STEP` | Repository, workflow filename, channel, and exact notification step name. Works without Grafana. |
 | Deploys | `DEPLOY_REPO`, `DEPLOY_WORKFLOW_IDS`, `DEPLOY_JOB`, `DEPLOY_STEPS` | Workflow list, job name substring, and `region=step name` pairs. The first region starts the check timers. |
 | Release details | `DEPLOY_PREPARE_JOB`, `DEPLOY_COMPONENTS`, `DEPLOY_COMPONENT_PATTERN`, `DEPLOY_TAG_PATTERN` | Required for deploys. Set the prepare job, allowed components, and two log patterns with one capture group each. |
@@ -50,13 +51,17 @@ Every name in the table starts with `SENTINEL_`. The first setting in each watch
 
 Each alert route has an `alertname` regex and a `channel` without the leading `#`. Python uses `re.search` on the alert name. If a route has `labels`, all listed values must match exactly. Unmatched alerts are ignored.
 
+Each Airflow route has a `dag` regex and a `channel` without the leading `#`. Python uses `re.search` on the DAG ID. The first matching route wins. Unmatched DAGs are ignored.
+
 ## Event types
 
 | Events | Meaning |
 | --- | --- |
-| `BASELINE`, `SYNTH_BASELINE`, `GHA_BASELINE` | First snapshot of alerts, monitors, or e2e failures. |
+| `BASELINE`, `SYNTH_BASELINE`, `AIRFLOW_BASELINE`, `GHA_BASELINE` | First snapshot of alerts, monitors, Airflow failures, or e2e failures. |
 | `FIRING`, `RESOLVED` | An alert or synthetic failure appeared or cleared. |
-| `POLL_ERROR`, `POLL_RECOVERED` | One event when polling fails and one when it recovers. Synthetic and e2e polls add `SYNTH_` and `GHA_`. |
+| `POLL_ERROR`, `POLL_RECOVERED` | One event when polling fails and one when it recovers. Synthetic, Airflow, and e2e polls add `SYNTH_`, `AIRFLOW_`, and `GHA_`. |
+| `AIRFLOW_FAILED` | A task instance failed and will not retry. A cleared task that fails again fires again. |
+| `AIRFLOW_UNPARSED` | Failure lines did not have the expected format. Shows the count and the start of the first line. |
 | `GHA_FAILED` | A failed run reached the notification step. Other failed runs go to `gha_quiet.log`. |
 | `DEPLOY_STARTED`, `DEPLOY_CHECK` | A deploy started or a check is due after the first region succeeded. |
 | `DEPLOY_FAILED`, `DEPLOY_STUCK` | A regional step failed, was cancelled, timed out, or ran too long. |
@@ -65,9 +70,13 @@ Each alert route has an `alertname` regex and a `channel` without the leading `#
 
 ## Limits
 
-Keep the machine awake. Alerts and synthetic monitors poll every 30 seconds. E2e runs poll on the first tick and every fourth tick after that. Deploys, commits, and PRs poll every 60 seconds.
+Keep the machine awake. Alerts and synthetic monitors poll every 30 seconds. Airflow failures and e2e runs poll on the first tick and every fourth tick after that. Deploys, commits, and PRs poll every 60 seconds.
 
-Alerts that start and end while Grafana is unreachable are missed. A new alert still active on recovery fires once. During normal polling, deploy and commit errors go only to `deploy_poll.err`. PR errors go only to `pr_poll.err`.
+Alerts that start and end while Grafana is unreachable are missed. A new alert still active on recovery fires once.
+
+Each Airflow query covers the time since the last successful one and overlaps it by 10 minutes, so failures during an outage or sleep fire on recovery. It looks back at most 24 hours. Older failures and log lines that reach CloudWatch more than 10 minutes late are missed.
+
+During normal polling, deploy and commit errors go only to `deploy_poll.err`. PR errors go only to `pr_poll.err`.
 
 ## Tests
 

@@ -13,6 +13,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "acme/web-api"
 PR = REPO + "#1"
+GRAFANA = dict(GRAFANA_URL="https://grafana.example.com", GRAFANA_USER="alex", GRAFANA_PASSWORD="example",
+               ALERT_ROUTES="[]")
+AIRFLOW = dict(
+    AIRFLOW_DATASOURCE_UID="example", AIRFLOW_REGION="us-east-1", AIRFLOW_LOG_GROUP='/example/"air flow"/scheduler',
+    AIRFLOW_ROUTES='[{"dag":"^web_","channel":"one"},{"dag":"daily","channel":"two"}]',
+)
 E2E = dict(E2E_REPO=REPO, E2E_WORKFLOW="test.ui.yml", E2E_CHANNEL="sample", E2E_NOTIFY_STEP='Notify "team"')
 PRS = dict(PR_OWNER="acme", PR_SELF="alex", PR_SINCE="2026-01-01")
 COMMITS = dict(COMMIT_REPO="acme/config", COMMIT_PATHS="prod-a=services/app/prod-a", COMMIT_EVENT="APP_PROD")
@@ -35,6 +41,23 @@ def jobs(conclusion):
         {"name": E2E["E2E_NOTIFY_STEP"], "conclusion": conclusion},
         {"name": "Other", "conclusion": "success"},
     ]}]}
+
+
+def finished(dag="web_daily", task="group.load_rows", map_index=-1, end="2027-01-01 13:35:53.249692+00:00", attempt=1):
+    return (
+        f"2027-01-01T13:35:56.869888Z [info     ] TaskInstance Finished: dag_id={dag}, task_id={task}, "
+        f"run_id=scheduled__2026-12-21T05:00:00+00:00, map_index={map_index}, "
+        f"run_start_date=2027-01-01 13:35:19.003599+00:00, run_end_date={end}, run_duration=34.2461, state=failed, "
+        f"executor=CeleryExecutor(parallelism=128), executor_state=success, try_number={attempt}, max_tries=0, "
+        "pool=default_pool, queue=q, priority_weight=5, operator=_PythonDecoratedOperator, queued_by_job_id=1, pid=1"
+    )
+
+
+def logs(*messages, at=0, status="Complete"):
+    return {"results": {"A": {"status": 200, "frames": [{
+        "schema": {"meta": {"custom": {"Status": status}}, "fields": [{"name": "@timestamp"}, {"name": "@message"}]},
+        "data": {"values": [[at] * len(messages), list(messages)]},
+    }]}}}
 
 
 class Case(unittest.TestCase):
@@ -74,11 +97,12 @@ class Case(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         return [line.split(" ", 1)[1] for line in result.stdout.splitlines()]
 
-    def diff(self, kind, data):
-        filename = {"alerts": "state", "synthetic": "synthetic_state", "gha": "gha_state"}[kind]
+    def diff(self, kind, data, *args):
+        filename = {"alerts": "state", "synthetic": "synthetic_state", "gha": "gha_state",
+                    "airflow": "airflow_state"}[kind]
         body = data if isinstance(data, str) else json.dumps(data)
         result = self.command(sys.executable, "-I", ROOT / f"diff_{kind}.py",
-                              self.state / (filename + ".json"), "12:00:00", body=body)
+                              self.state / (filename + ".json"), "12:00:00", *args, body=body)
         self.assertEqual(result.stderr, "")
         return result.stdout.splitlines()
 
@@ -185,6 +209,146 @@ class DiffTests(Case):
         self.assertEqual(self.read("gha_state.json"), {"failed_run_ids": []})
         self.responses({"run view 1": jobs("success")})
         self.assertIn(" GHA_FAILED ", self.diff("gha", [run_info(1)])[0])
+
+
+class AirflowTests(Case):
+    def setUp(self):
+        super().setUp()
+        self.configure(**AIRFLOW)
+
+    # Times are whole minutes so that windows are easy to read.
+    def airflow(self, data, minute):
+        return self.diff("airflow", data, str(minute * 60000))
+
+    def request(self, minute):
+        result = self.command(sys.executable, "-I", ROOT / "diff_airflow.py", "--query",
+                              self.state / "airflow_state.json", str(minute * 60000))
+        self.assertEqual(result.stderr, "")
+        return json.loads(result.stdout)
+
+    def window(self, minute):
+        body = self.request(minute)
+        return int(body["from"]) / 60000, int(body["to"]) / 60000
+
+    def event(self, channel, dag, task="group.load_rows", map_index=-1, end="2027-01-01T13:35:53.249692+00:00", attempt=1):
+        return (f"12:00:00 AIRFLOW_FAILED #{channel} {dag} task={task} map_index={map_index} "
+                f"run=scheduled__2026-12-21T05:00:00+00:00 try={attempt} end={end}")
+
+    def test_request_body_encodes_settings(self):
+        group = AIRFLOW["AIRFLOW_LOG_GROUP"]
+        self.assertEqual(self.request(5000), {
+            "queries": [{
+                "refId": "A",
+                "datasource": {"type": "cloudwatch", "uid": "example"},
+                "queryMode": "Logs",
+                "region": "us-east-1",
+                "expression": "fields @timestamp, @message | filter @message like /TaskInstance Finished:/ "
+                              "and @message like /, state=failed,/ | sort @timestamp asc | limit 1000",
+                "logGroups": [{"name": group}],
+                "logGroupNames": [group],
+            }],
+            "from": str(4990 * 60000),
+            "to": str(5000 * 60000),
+        })
+
+    def test_first_matching_route_and_mapped_tasks(self):
+        self.assertEqual(self.airflow(logs(), 5000), ["12:00:00 AIRFLOW_BASELINE 0 failed tasks in watched DAGs"])
+        self.assertEqual(self.airflow(logs(
+            finished("web_daily"), finished("app_daily", map_index=6), finished("app_daily", map_index=7),
+            finished("app_web_hourly"),
+        ), 5002), [
+            self.event("one", "web_daily"),
+            self.event("two", "app_daily", map_index=6),
+            self.event("two", "app_daily", map_index=7),
+        ])
+
+    def test_baseline_then_each_failure_fires_once(self):
+        old, new = finished(task="old"), finished(task="new")
+        self.assertEqual(self.airflow(logs(old), 5000), ["12:00:00 AIRFLOW_BASELINE 1 failed tasks in watched DAGs"])
+        self.assertEqual(self.airflow(logs(old, new), 5002), [self.event("one", "web_daily", task="new")])
+        self.assertEqual(self.airflow(logs(old, new), 5004), [])
+        # CloudWatch can leave a line out of one answer and return it in the next.
+        self.assertEqual(self.airflow(logs(), 5006), [])
+        self.assertEqual(self.airflow(logs(old, new), 5008), [])
+
+    def test_cleared_task_fires_again(self):
+        self.airflow(logs(), 5000)
+        first = finished()
+        retried = finished(attempt=2)
+        same_attempt = finished(end="2027-01-01 13:40:00+00:00")
+        self.assertEqual(self.airflow(logs(first), 5002), [self.event("one", "web_daily")])
+        self.assertEqual(self.airflow(logs(first, retried, same_attempt), 5004), [
+            self.event("one", "web_daily", attempt=2),
+            self.event("one", "web_daily", end="2027-01-01T13:40:00+00:00"),
+        ])
+
+    def test_seen_keys_last_as_long_as_the_window_can_return_them(self):
+        self.airflow(logs(), 5000)
+        self.airflow(logs(finished()), 5002)
+        self.airflow(logs(), 5012)
+        self.assertEqual(self.window(5014), (5002, 5014))
+        self.assertEqual(len(self.read("airflow_state.json")["seen"]), 1)
+        self.airflow(logs(), 5014)
+        self.assertEqual(self.window(5016), (5004, 5016))
+        self.assertEqual(self.read("airflow_state.json"), {"end": 5014 * 60000, "seen": {}})
+
+    def test_outage_keeps_state_and_catches_failures_from_the_gap(self):
+        before, during = finished(task="before"), finished(task="during")
+        self.airflow(logs(before), 5000)
+        error = {"results": {"A": {"error": "Throttled", "status": 500}}}
+        raw = json.dumps(error)
+        self.assertEqual(self.airflow(error, 5002), [f"12:00:00 AIRFLOW_POLL_ERROR {raw} body={raw!r}"])
+        for data in ("curl failed", {"message": "Unauthorized"}, [], {"results": {}}, logs(status="Timeout")):
+            self.assertEqual(self.airflow(data, 5100), [])
+        state = self.read("airflow_state.json")
+        self.assertTrue(state["__error__"])
+        self.assertEqual(state["end"], 5000 * 60000)
+        self.assertEqual(len(state["seen"]), 1)
+        self.assertEqual(self.window(5200), (4990, 5200))
+        self.assertEqual(self.airflow(logs(before, during), 5200), [
+            "12:00:00 AIRFLOW_POLL_RECOVERED", self.event("one", "web_daily", task="during"),
+        ])
+        self.assertNotIn("__error__", self.read("airflow_state.json"))
+        self.assertEqual(self.window(5202), (5190, 5202))
+
+    def test_first_poll_error_keeps_the_first_window(self):
+        self.assertEqual(len(self.airflow("curl failed", 5000)), 1)
+        self.assertEqual(self.airflow("curl failed", 5060), [])
+        self.assertEqual(self.window(5062), (4990, 5062))
+        self.assertEqual(self.airflow(logs(finished()), 5062), [
+            "12:00:00 AIRFLOW_POLL_RECOVERED", self.event("one", "web_daily"),
+        ])
+
+    def test_look_back_stops_at_24_hours(self):
+        self.airflow(logs(), 5000)
+        self.assertEqual(self.window(5000 + 1430), (4990, 6430))
+        self.assertEqual(self.window(5000 + 1431), (4991, 6431))
+        self.assertEqual(self.window(9000), (9000 - 1440, 9000))
+
+    def test_full_answer_continues_from_its_last_row(self):
+        self.airflow(logs(), 5000)
+        rows = [finished(map_index=i) for i in range(1000)]
+        self.assertEqual(len(self.airflow(logs(*rows, at=5100 * 60000 + 7), 5600)), 1000)
+        self.assertEqual(self.window(5602), (5100, 5602))
+        self.assertEqual(self.airflow(logs(rows[-1], finished(map_index=1000)), 5602),
+                         [self.event("one", "web_daily", map_index=1000)])
+        self.assertEqual(self.window(5604), (5592, 5604))
+
+    def test_empty_answers_are_not_errors(self):
+        self.airflow(logs(), 5000)
+        no_data = {"schema": {"fields": [{"name": "@timestamp"}, {"name": "@message"}]}}
+        for frames in ([], [no_data], [dict(no_data, data={"values": []})], [dict(no_data, data={"values": [[], []]})]):
+            with self.subTest(frames=frames):
+                self.assertEqual(self.airflow({"results": {"A": {"status": 200, "frames": frames}}}, 5002), [])
+        self.assertEqual(self.airflow({"results": {"A": {"status": 200}}}, 5002), [])
+
+    def test_unparsed_lines_are_reported_once_beside_good_ones(self):
+        self.airflow(logs(), 5000)
+        odd = "TaskInstance Finished: dag=web_daily, state=failed, \n"
+        self.assertEqual(self.airflow(logs(odd, finished()), 5002), [
+            self.event("one", "web_daily"), f"12:00:00 AIRFLOW_UNPARSED 1 lines first={odd!r}",
+        ])
+        self.assertEqual(self.airflow(logs(odd, finished()), 5004), [])
 
 
 def ago(minutes):
@@ -347,6 +511,10 @@ class CommandTests(Case):
         for settings, missing in [
             (dict(GRAFANA_URL="https://grafana.example.com"), "GRAFANA_USER"),
             (dict(SYNTHETIC_DATASOURCE_UID="example", SYNTHETIC_QUERY="test"), "GRAFANA_URL"),
+            (dict(AIRFLOW, GRAFANA_USER="alex", GRAFANA_PASSWORD="example"), "GRAFANA_URL"),
+            (dict(GRAFANA, AIRFLOW_DATASOURCE_UID="example"), "AIRFLOW_REGION"),
+            (dict(GRAFANA, **dict(AIRFLOW, AIRFLOW_LOG_GROUP="")), "AIRFLOW_LOG_GROUP"),
+            (dict(GRAFANA, **dict(AIRFLOW, AIRFLOW_ROUTES="")), "AIRFLOW_ROUTES"),
             (dict(E2E_REPO=REPO), "E2E_WORKFLOW"),
             (dict(DEPLOY_REPO=REPO), "DEPLOY_WORKFLOW_IDS"),
             (dict(COMMIT_REPO=REPO), "COMMIT_PATHS"),
@@ -407,7 +575,7 @@ fi""")
         self.command(ROOT / "sentinel", "pr-add", PR, "discussion")
         before = (self.state / "pr_watch.json").read_text()
         (self.state / "events.log").write_text("history\n")
-        other = ["synthetic_state.json", "deploy_state.json", "gha_state.json"]
+        other = ["synthetic_state.json", "deploy_state.json", "gha_state.json", "airflow_state.json"]
         for name in other + ["state.json"]:
             (self.state / name).write_text("{}")
         p = self.launch(ROOT / "sentinel", "start", "--reset")
@@ -432,6 +600,48 @@ if [ "$(wc -l < "$HOME/children")" -ge 5 ]; then exec /bin/sleep "$@"; fi""")
         calls = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
         self.assertEqual([c[1] for c in calls], ["list", "view", "list", "list"])
         self.assertEqual(calls[0][2:8], ["-R", REPO, "--workflow", "test.ui.yml", "--limit", "20"])
+
+    def test_airflow_polls_on_the_first_and_every_fourth_tick(self):
+        self.configure(**GRAFANA, **AIRFLOW)
+        self.fake("curl", """echo "$@" >> "$HOME/curls"
+case "$*" in
+  */api/ds/query) echo '{"results":{"A":{"status":200,"frames":[]}}}' ;;
+  *) echo '[]' ;;
+esac""")
+        self.fake("sleep", """echo "$PPID $$ $1" >> "$HOME/children"
+if [ "$(wc -l < "$HOME/children")" -ge 5 ]; then exec /bin/sleep "$@"; fi""")
+        started = int(time.time())
+        p = self.launch(ROOT / "sentinel", "start")
+        self.sleepers(5)
+        self.assertEqual(self.stop(p), ("Enabled watchers: alerts airflow\n", ""))
+        calls = (self.home / "curls").read_text().splitlines()
+        self.assertEqual(["/api/ds/query" in call for call in calls],
+                         [False, True, False, False, False, False, True])
+        options, rest = calls[1].split(" -d ")
+        self.assertEqual(options, "-s --max-time 60 -u alex:example -H Content-Type: application/json")
+        body, url = rest.rsplit(" ", 1)
+        self.assertEqual(url, "https://grafana.example.com/api/ds/query")
+        body = json.loads(body)
+        self.assertEqual(body["queries"][0]["logGroupNames"], [AIRFLOW["AIRFLOW_LOG_GROUP"]])
+        self.assertEqual(int(body["to"]) - int(body["from"]), 600000)
+        self.assertLessEqual(started * 1000, int(body["to"]))
+        last = json.loads(calls[6].split(" -d ")[1].rsplit(" ", 1)[0])
+        self.assertEqual(int(last["from"]), int(body["to"]) - 600000)
+        self.assertEqual(self.read("airflow_state.json"), {"end": int(last["to"]), "seen": {}})
+        log = (self.state / "events.log").read_text().splitlines()
+        self.assertEqual([line.split(" ", 1)[1] for line in log], [
+            "BASELINE 0 active alerts in watched channels", "AIRFLOW_BASELINE 0 failed tasks in watched DAGs",
+        ])
+
+    def test_airflow_error_does_not_print_the_password(self):
+        self.configure(**dict(GRAFANA, GRAFANA_PASSWORD="my password"), **AIRFLOW)
+        self.fake("curl", "exit 7")
+        p = self.launch(ROOT / "sentinel", "start")
+        self.sleepers(1)
+        self.assertEqual(self.stop(p), ("Enabled watchers: alerts airflow\n", ""))
+        log = (self.state / "events.log").read_text()
+        self.assertIn(" AIRFLOW_POLL_ERROR ", log)
+        self.assertNotIn("my password", log)
 
     def test_seed_deploy_and_pr_only_when_missing(self):
         self.configure(**DEPLOYS, **PRS)
