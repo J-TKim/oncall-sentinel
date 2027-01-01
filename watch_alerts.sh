@@ -21,6 +21,12 @@ while true; do
       --json databaseId,conclusion,status,event,headBranch,createdAt,url 2>/dev/null || echo "gh failed")
     printf '%s' "$body" | python3 -I "$D/diff_gha.py" "$state/gha_state.json" "$now"
   fi
+  if [ -n "$SENTINEL_AIRFLOW_DATASOURCE_UID" ] && [ $((tick % 4)) -eq 0 ]; then
+    to=$(date '+%s')000
+    query=$(python3 -I "$D/diff_airflow.py" --query "$state/airflow_state.json" "$to")
+    body=$(curl -s --max-time 60 -u "$auth" -H "Content-Type: application/json" -d "$query" "$base/api/ds/query" || echo "curl failed")
+    printf '%s' "$body" | python3 -I "$D/diff_airflow.py" "$state/airflow_state.json" "$now" "$to"
+  fi
   tick=$((tick + 1))
   sleep 30
 done
